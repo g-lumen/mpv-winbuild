@@ -1,0 +1,293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Custom Build <custom@build.local>
+Date: Wed, 08 Jan 2026 00:35:00 +0800
+Subject: [PATCH] packages: compile minimal libmpv for video playback
+
+This patch creates a minimal libmpv build optimized for:
+- MP4 and common video format playback
+- Network streaming (RTMP, UDP, TCP, HTTP, HTTPS)
+- Hardware acceleration (DXVA2, D3D11VA, NVDEC)
+- LGPL license compliance
+
+Disabled features:
+- GPL components (x264, x265, xvid, rubberband, etc.)
+- Subtitle rendering (libass, libaribcaption, libzvbi)
+- Blu-ray/DVD playback
+- Scripting engines (LuaJIT, muJS, VapourSynth, AviSynth)
+- Audio spatialization (openal-soft, libmysofa, libbs2b)
+- Unnecessary network libs (libssh, libsrt)
+- Image formats (libjxl for encoding)
+---
+ cmake/packages_check.cmake |   6 +--
+ packages/ffmpeg.cmake      |  80 ++++++-------------------------
+ packages/libarchive.cmake  |   3 +-
+ packages/mpv.cmake         |  45 ++++--------------
+ 4 files changed, 28 insertions(+), 106 deletions(-)
+
+diff --git a/cmake/packages_check.cmake b/cmake/packages_check.cmake
+index acf8ccb..minimal1 100644
+--- a/cmake/packages_check.cmake
++++ b/cmake/packages_check.cmake
+@@ -7,11 +7,7 @@ if(COMPILER_TOOLCHAIN STREQUAL "gcc")
+     set(ffmpeg_extra_libs "-lstdc++")
+     set(libjxl_unaligned_vector "-Wa,-muse-unaligned-vector-move") # fix crash on AVX2 proc (64bit) due to unaligned stack memory
+     set(mpv_copy_debug COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/mpv.debug ${CMAKE_CURRENT_BINARY_DIR}/mpv-debug/mpv.debug)
+-    set(mpv_add_debuglink COMMAND ${EXEC} ${TARGET_ARCH}-objcopy --only-keep-debug <BINARY_DIR>/mpv.exe <BINARY_DIR>/mpv.debug
+-                          COMMAND ${EXEC} ${TARGET_ARCH}-strip -s <BINARY_DIR>/mpv.exe
+-                          COMMAND ${EXEC} ${TARGET_ARCH}-objcopy --add-gnu-debuglink=<BINARY_DIR>/mpv.debug <BINARY_DIR>/mpv.exe
+-                          COMMAND ${EXEC} ${TARGET_ARCH}-strip -s <BINARY_DIR>/mpv.com
+-                          COMMAND ${EXEC} ${TARGET_ARCH}-strip -s <BINARY_DIR>/libmpv-2.dll)
++    set(mpv_add_debuglink COMMAND ${EXEC} ${TARGET_ARCH}-strip -s <BINARY_DIR>/libmpv-2.dll)
+ elseif(COMPILER_TOOLCHAIN STREQUAL "clang")
+     set(rust_target "gnullvm")
+     set(vapoursynth_pkgconfig_libs "-lVapourSynth -Wl,-delayload=VapourSynth.dll")
+diff --git a/packages/ffmpeg.cmake b/packages/ffmpeg.cmake
+index 252c687..minimal2 100644
+--- a/packages/ffmpeg.cmake
++++ b/packages/ffmpeg.cmake
+@@ -1,48 +1,24 @@
+ ExternalProject_Add(ffmpeg
+     DEPENDS
+         amf-headers
+-        avisynth-headers
+         ${nvcodec_headers}
+         bzip2
+-        lame
+         lcms2
+         openssl
+-        libssh
+-        libsrt
+-        libass
+-        libbluray
+-        libdvdnav
+-        libdvdread
+-        libmodplug
+         libpng
+-        libsoxr
+         libvpx
+         libwebp
+         libzimg
+-        libbs2b
+-        libmysofa
+         ogg
+-        opus
+-        speex
+         vorbis
+-        x264
+-        ${ffmpeg_x265}
+-        xvidcore
+         libxml2
+-        libvpl
+-        libopenmpt
+-        libjxl
+-        shaderc
+-        libplacebo
+-        libzvbi
+-        libaribcaption
+-        aom
+-        svtav1
+         dav1d
+-        vapoursynth
+-        ${ffmpeg_uavs3d}
+-        ${ffmpeg_davs2}
+-        rubberband
+         libva
+-        openal-soft
++        zlib
++        zstd
+     GIT_REPOSITORY https://github.com/FFmpeg/FFmpeg.git
+-    GIT_SHALLOW 1
++    GIT_TAG n6.1.2
+     SOURCE_DIR ${SOURCE_LOCATION}
+     UPDATE_COMMAND ""
+     CONFIGURE_COMMAND ${EXEC} <SOURCE_DIR>/configure
+@@ -52,60 +28,32 @@ ExternalProject_Add(ffmpeg
+         --pkg-config-flags=--static
+         --enable-cross-compile
+         --enable-runtime-cpudetect
+-        --enable-gpl
+         --enable-version3
+-        --enable-avisynth
+-        --enable-vapoursynth
+-        --enable-libass
+-        --enable-libbluray
+-        --enable-libdvdnav
+-        --enable-libdvdread
+-        --enable-libfreetype
+-        --enable-libfribidi
+-        --enable-libfontconfig
+-        --enable-libharfbuzz
+-        --enable-libmp3lame
+-        --enable-libopus
+-        --enable-libogg
+-        --enable-libmodplug
+-        --enable-libspeex
+-        --enable-libvorbis
+-        --enable-libbs2b
+-        --enable-librubberband
+         --enable-libvpx
+         --enable-libwebp
+-        --enable-libx264
+-        --enable-libx265
+-        --enable-libaom
+-        --enable-libsvtav1
+         --enable-libdav1d
+-        ${ffmpeg_davs2_cmd}
+-        ${ffmpeg_uavs3d_cmd}
+-        --enable-libxvid
+         --enable-libzimg
+         --enable-openssl
+         --enable-libxml2
+-        --enable-libmysofa
+-        --enable-libssh
+-        --enable-libsrt
+-        --enable-libvpl
+-        --enable-libjxl
+-        --enable-libplacebo
+-        --enable-libshaderc
+-        --enable-libzvbi
+-        --enable-libaribcaption
+         ${ffmpeg_cuda}
+         --enable-amf
+         --enable-ffnvcodec
+         --enable-cuda
+         --enable-cuvid
+-        --enable-nvdec
+-        --enable-nvenc
+         --enable-d3d11va
+-        --enable-d3d12va
+         --enable-dxva2
+-        --enable-libopenmpt
+-        --enable-liblc3
+-        --enable-libopenal
++        --enable-network
++        --enable-protocol=file,http,https,tcp,udp,rtmp,rtmps,hls
++        --enable-demuxer=mov,mp4,m4a,3gp,3g2,avi,mkv,webm,flv,mpegts,hls
++        --enable-decoder=h264,hevc,vp8,vp9,av1,aac,mp3,ac3,eac3,vorbis,opus,flac,pcm_s16le,pcm_s24le
++        --enable-parser=h264,hevc,vp8,vp9,av1,aac,mpegaudio,opus,vorbis
++        --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc
++        --disable-encoders
++        --disable-muxers
++        --disable-devices
++        --disable-filters
++        --enable-filter=aformat,aresample,format,scale,fps,null,anull
+         ${ffmpeg_extra_libs}
+         "--extra-cflags=${ffmpeg_CFLAGS}"
+         "--extra-ldflags=${ffmpeg_LDFLAGS}"
+diff --git a/packages/libarchive.cmake b/packages/libarchive.cmake
+index 390e685..minimal3 100644
+--- a/packages/libarchive.cmake
++++ b/packages/libarchive.cmake
+@@ -2,7 +2,6 @@ ExternalProject_Add(libarchive
+     DEPENDS
+         bzip2
+         expat
+-        lzo
+         xz
+         zlib
+         zstd
+@@ -27,7 +26,7 @@ ExternalProject_Add(libarchive
+         -DENABLE_ICONV=ON
+         -DENABLE_LIBXML2=ON
+         -DENABLE_EXPAT=ON
+-        -DENABLE_LZO=ON
++        -DENABLE_LZO=OFF
+         -DENABLE_LZMA=ON
+         -DENABLE_CPIO=OFF
+         -DENABLE_CAT=OFF
+diff --git a/packages/mpv.cmake b/packages/mpv.cmake
+index 8624aec..minimal4 100644
+--- a/packages/mpv.cmake
++++ b/packages/mpv.cmake
+@@ -3,18 +3,10 @@ ExternalProject_Add(mpv
+         angle
+         ffmpeg
+         lcms2
+-        libarchive
+-        libass
+-        libdvdnav
+-        libdvdread
+         libiconv
+         libjpeg
+         libpng
+-        luajit
+-        rubberband
+         uchardet
+-        openal-soft
+-        mujs
+         vulkan
+         shaderc
+         spirv-cross
+@@ -32,23 +24,21 @@ ExternalProject_Add(mpv
+         --cross-file=${MESON_CROSS}
+         --default-library=shared
+         --prefer-static
++        -Dgpl=false
+         -Ddebug=true
+         -Db_ndebug=true
+         -Doptimization=3
+         -Db_lto=true
+         ${mpv_lto_mode}
++        -Dcplayer=false
+         -Dlibmpv=true
+-        -Dpdf-build=enabled
+-        -Dlua=enabled
+-        -Djavascript=enabled
+-        -Dsdl2-gamepad=enabled
+-        -Dlibarchive=enabled
+-        -Dlibbluray=enabled
+-        -Ddvdnav=enabled
++        -Dpdf-build=disabled
++        -Dlua=disabled
++        -Djavascript=disabled
++        -Dsdl2-gamepad=disabled
++        -Dlibarchive=disabled
++        -Dlibbluray=disabled
++        -Ddvdnav=disabled
+         -Duchardet=enabled
+-        -Drubberband=enabled
++        -Drubberband=disabled
+         -Dlcms2=enabled
+-        -Dopenal=enabled
++        -Dopenal=disabled
+         -Dspirv-cross=enabled
+         -Dvulkan=enabled
+-        -Dvapoursynth=enabled
++        -Dvapoursynth=disabled
+         -Dlibplacebo=enabled
+         -Dd3d11=enabled
+         BUILD_COMMAND ${MESON_BUILD}
+@@ -67,13 +57,6 @@ ExternalProject_Add_Step(mpv strip-binary
+
+ ExternalProject_Add_Step(mpv copy-binary
+     DEPENDEES strip-binary
+-    COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/mpv.exe                           ${CMAKE_CURRENT_BINARY_DIR}/mpv-package/mpv.exe
+-    COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/mpv.com                           ${CMAKE_CURRENT_BINARY_DIR}/mpv-package/mpv.com
+-    COMMAND ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/etc/mpv-register.bat              ${CMAKE_CURRENT_BINARY_DIR}/mpv-package/mpv-register.bat
+-    COMMAND ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/etc/mpv-unregister.bat            ${CMAKE_CURRENT_BINARY_DIR}/mpv-package/mpv-unregister.bat
+-    COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/mpv.pdf                           ${CMAKE_CURRENT_BINARY_DIR}/mpv-package/doc/manual.pdf
+-    COMMAND ${CMAKE_COMMAND} -E copy ${MINGW_INSTALL_PREFIX}/etc/fonts/fonts.conf   ${CMAKE_CURRENT_BINARY_DIR}/mpv-package/mpv/fonts.conf
+-    ${mpv_copy_debug}
+     COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/libmpv-2.dll          ${CMAKE_CURRENT_BINARY_DIR}/mpv-dev/libmpv-2.dll
+     COMMAND ${CMAKE_COMMAND} -E copy <BINARY_DIR>/libmpv.dll.a          ${CMAKE_CURRENT_BINARY_DIR}/mpv-dev/libmpv.dll.a
+     COMMAND ${CMAKE_COMMAND} -E copy <SOURCE_DIR>/include/mpv/client.h       ${CMAKE_CURRENT_BINARY_DIR}/mpv-dev/include/mpv/client.h
+@@ -93,14 +76,8 @@ mv $2 $2-git-\${GIT}")
+ ExternalProject_Add_Step(mpv copy-package-dir
+     DEPENDEES copy-binary
+     COMMAND chmod 755 ${RENAME}
+-    COMMAND mv ${CMAKE_CURRENT_BINARY_DIR}/mpv-package ${CMAKE_BINARY_DIR}/mpv-${TARGET_CPU}${x86_64_LEVEL}-${BUILDDATE}
+-    COMMAND ${RENAME} <SOURCE_DIR> ${CMAKE_BINARY_DIR}/mpv-${TARGET_CPU}${x86_64_LEVEL}-${BUILDDATE}
+
+-    COMMAND mv ${CMAKE_CURRENT_BINARY_DIR}/mpv-debug ${CMAKE_BINARY_DIR}/mpv-debug-${TARGET_CPU}${x86_64_LEVEL}-${BUILDDATE}
+-    COMMAND ${RENAME} <SOURCE_DIR> ${CMAKE_BINARY_DIR}/mpv-debug-${TARGET_CPU}${x86_64_LEVEL}-${BUILDDATE}
+-
+-    COMMAND mv ${CMAKE_CURRENT_BINARY_DIR}/mpv-dev ${CMAKE_BINARY_DIR}/mpv-dev-${TARGET_CPU}${x86_64_LEVEL}-${BUILDDATE}
+-    COMMAND ${RENAME} <SOURCE_DIR> ${CMAKE_BINARY_DIR}/mpv-dev-${TARGET_CPU}${x86_64_LEVEL}-${BUILDDATE}
++    COMMAND mv ${CMAKE_CURRENT_BINARY_DIR}/mpv-dev ${CMAKE_BINARY_DIR}/mpv-dev-minimal-${TARGET_CPU}${x86_64_LEVEL}-${BUILDDATE}
++    COMMAND ${RENAME} <SOURCE_DIR> ${CMAKE_BINARY_DIR}/mpv-dev-minimal-${TARGET_CPU}${x86_64_LEVEL}-${BUILDDATE}
+     COMMENT "Moving mpv package folder"
+     LOG 1
+ )
+-- 
+2.51.2.windows.1
+

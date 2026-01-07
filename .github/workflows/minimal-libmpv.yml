@@ -1,0 +1,340 @@
+name: Minimal libmpv
+
+on: 
+  workflow_dispatch:
+    inputs:
+      needclean:
+        description: 'Build without cache'
+        required: false
+        default: false
+        type: boolean
+      no_save_cache:
+        description: "Don't save caches after success build"
+        required: false
+        default: false
+        type: boolean
+      release:
+        description: "Publish a release"
+        required: false
+        default: false
+        type: boolean
+      run_name:
+        description: 'The name displayed in the list of workflow runs'
+        required: false
+
+run-name: "${{ inputs.run_name != '' && inputs.run_name || 'Minimal libmpv (x86_64, Clang)' }}"
+
+permissions:
+  actions: write
+  attestations: write
+  contents: write
+
+jobs:
+  params:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.script.outputs.sha }}
+      cache_suffix: ${{ steps.script.outputs.cache_suffix }}
+    steps:
+      - id: script
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const commit = await github.rest.repos.getCommit({
+              owner: 'mpv-player',
+              repo: 'mpv',
+              ref: `master`
+            })
+            core.setOutput('sha', String(commit.data.sha))
+            
+            const cache_suffix = new Date().toISOString().split('T')[0] + '-' + context.runId + '-' + context.runAttempt
+            core.setOutput('cache_suffix', cache_suffix)
+
+  build_minimal_libmpv:
+    name: Build Minimal libmpv (x86_64)
+    needs: params
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/archlinux/archlinux:base-devel
+
+    steps:
+      - name: Install Dependencies
+        run: |
+          sudo echo -e "[multilib]\nInclude = /etc/pacman.d/mirrorlist" | sudo tee -a /etc/pacman.conf >/dev/null
+          sudo pacman-key --init
+          sudo pacman-key --populate archlinux
+          sudo pacman -Syu --noconfirm
+          sudo pacman -S --noconfirm --needed git ninja cmake meson clang lld libc++ unzip ragel yasm nasm gperf rst2pdf lib32-gcc-libs lib32-glib2 python-cairo curl wget mimalloc ccache python-pip 7zip
+          sudo pacman -U --noconfirm https://archive.archlinux.org/packages/m/meson/meson-1.9.2-1-any.pkg.tar.zst
+          sudo python -m pip install --break-system-packages roman
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --global pull.rebase true
+          git config --global rebase.autoStash true
+          git config --global fetch.prune true
+
+      - uses: actions/checkout@v6
+
+      - name: Checkout toolchain
+        uses: actions/checkout@v6
+        with:
+          repository: shinchiro/mpv-winbuild-cmake
+          path: mpv-winbuild-cmake
+          fetch-depth: 0
+
+      - name: Prepare
+        run: |
+          echo "sha=${{ needs.params.outputs.sha }}" >> $GITHUB_ENV
+          echo "short_time=$(date "+%Y-%m-%d")" >> $GITHUB_ENV
+          echo "cache_suffix=${{ needs.params.outputs.cache_suffix }}" >> $GITHUB_ENV
+          sed -i '/ccache_conf.in/d' mpv-winbuild-cmake/CMakeLists.txt
+          sed -i '/ccache/d' mpv-winbuild-cmake/exec.in
+
+      - name: Restore LLVM cache
+        uses: actions/cache/restore@v5.0.1
+        with: 
+          path: mpv-winbuild-cmake/clang_root
+          key: llvm-${{ env.cache_suffix }}
+          restore-keys: |
+            llvm-
+
+      - name: Restore clang sysroot cache
+        uses: actions/cache/restore@v5.0.1
+        with: 
+          path: mpv-winbuild-cmake/clang_root
+          key: 64-clang_root-${{ env.cache_suffix }}
+          restore-keys: |
+            64-clang_root-
+
+      - name: Restore Source Cache
+        uses: actions/cache/restore@v5.0.1
+        with:
+          path: mpv-winbuild-cmake/src_packages
+          key: source-${{ env.cache_suffix }}
+          restore-keys: |
+            source-
+
+      - name: Restore Build Cache
+        if: ${{ inputs.needclean != true }}
+        uses: actions/cache/restore@v5.0.1
+        with:
+          path: mpv-winbuild-cmake/build64
+          key: minimal-clang-build64-${{ env.cache_suffix }}
+          restore-keys: |
+            minimal-clang-build64-
+            clang-build64-
+
+      - name: Set up ccache
+        uses: Chocobo1/setup-ccache-action@v1
+        with:
+          update_packager_index: false
+          install_ccache: false
+          store_cache: ${{ inputs.no_save_cache != true }}
+          override_cache_key: ccache-minimal-build64-clang
+          ccache_options: |
+            cache_dir=${{ github.workspace }}/.ccache
+            max_size=500M
+            sloppiness=locale,time_macros
+            compiler_check=none
+
+      - name: Apply patches
+        run: |
+          cd mpv-winbuild-cmake
+          # Apply base patches
+          if [[ "$(ls -A ../patch/*.patch 2>/dev/null)" ]]; then
+            for patch in ../patch/*.patch ; do
+              git am --3way "$patch" || git am --abort
+            done
+          fi
+          # Apply minimal libmpv patch
+          git am --3way ../compile-minimal-libmpv.patch
+
+      - name: Build
+        id: build
+        shell: bash
+        run: |
+          chmod +x build.sh
+          cd mpv-winbuild-cmake
+          
+          # Build configuration
+          bit="64"
+          arch="x86_64"
+          compiler="clang"
+          clang_root=$(pwd)/clang_root
+          buildroot=$(pwd)
+          srcdir=$(pwd)/src_packages
+          gitdir=$(pwd)
+          
+          clang_option=(-DCMAKE_INSTALL_PREFIX=$clang_root -DMINGW_INSTALL_PREFIX=$buildroot/build$bit/install/$arch-w64-mingw32 -DCLANG_PACKAGES_LTO=ON)
+          
+          cmake -Wno-dev --fresh \
+            -DTARGET_ARCH=$arch-w64-mingw32 \
+            -DCOMPILER_TOOLCHAIN=$compiler \
+            "${clang_option[@]}" \
+            -DENABLE_CCACHE=ON \
+            -DSINGLE_SOURCE_LOCATION=$srcdir \
+            -DRUSTUP_LOCATION=$buildroot/install_rustup \
+            -G Ninja \
+            -H$gitdir \
+            -B$buildroot/build$bit
+          
+          ninja -C $buildroot/build$bit download || true
+          
+          # Build LLVM/Clang if not cached
+          if [ ! "$(ls -A $clang_root/bin/clang 2>/dev/null)" ]; then
+            ninja -C $buildroot/build$bit llvm && ninja -C $buildroot/build$bit llvm-clang
+          fi
+          
+          ninja -C $buildroot/build$bit update
+          ninja -C $buildroot/build$bit mpv-fullclean
+          ninja -C $buildroot/build$bit mpv
+          
+          if [ -n "$(find $buildroot/build$bit -maxdepth 1 -type d -name "mpv*$arch*" -print -quit)" ] ; then
+            echo "Successfully compiled. Continue"
+          else
+            echo "Failed to compile. Stop"
+            exit 1
+          fi
+
+      - name: Package
+        run: |
+          mkdir -p release
+          cd mpv-winbuild-cmake
+          mv build64/mpv-dev-minimal-* ../release/ || true
+          cd ../release
+          for dir in ./mpv*; do
+            if [ -d "$dir" ]; then
+              7z a -m0=lzma2 -mx=9 -ms=on "$dir.7z" "$dir"/* -x!*.7z
+              rm -rf "$dir"
+            fi
+          done
+
+      - name: Collect logs
+        if: ${{ always() }}
+        run: |
+          sudo 7z a logs.7z $(find mpv-winbuild-cmake/build64 -type f -iname "*-*.log" -or -wholename "*/ffbuild/config.log") 2>/dev/null || true
+
+      - name: Upload logs
+        uses: actions/upload-artifact@v6
+        if: ${{ always() }}
+        with:
+          name: minimal-libmpv-logs
+          path: logs.7z
+
+      - name: Get artifact info
+        id: get_files
+        run: |
+          cd release
+          for f in mpv-dev-minimal-*.7z; do
+            if [ -f "$f" ]; then
+              echo "artifact_name=$f" >> $GITHUB_ENV
+              echo "artifact_path=release/$f" >> $GITHUB_ENV
+            fi
+          done
+
+      - name: Upload minimal libmpv
+        uses: actions/upload-artifact@v6
+        if: ${{ env.artifact_name }}
+        with:
+          name: ${{ env.artifact_name }}
+          path: ${{ env.artifact_path }}
+
+      - name: Save clang sysroot cache
+        if: ${{ inputs.no_save_cache != true }}
+        uses: actions/cache/save@v5.0.1
+        with: 
+          path: mpv-winbuild-cmake/clang_root
+          key: 64-clang_root-${{ env.cache_suffix }}
+
+      - name: Save Sources Cache
+        if: ${{ inputs.no_save_cache != true }}
+        uses: actions/cache/save@v5.0.1
+        with:
+          path: mpv-winbuild-cmake/src_packages
+          key: source-${{ env.cache_suffix }}
+
+      - name: Save Build Cache
+        if: ${{ inputs.no_save_cache != true }}
+        uses: actions/cache/save@v5.0.1
+        with:
+          path: mpv-winbuild-cmake/build64
+          key: minimal-clang-build64-${{ env.cache_suffix }}
+
+  publish_release:
+    name: Publish release
+    needs: [build_minimal_libmpv, params]
+    if: ${{ inputs.release == true }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+          pattern: 'mpv-dev-minimal*'
+          merge-multiple: true
+
+      - name: Check artifacts
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const globber = await glob.create(`artifacts/mpv-dev-minimal*.7z`);
+            const files = await globber.glob();
+            if (files.length == 0) {
+              core.setFailed("Artifact does not exist!");
+            }
+
+      - name: Get current time
+        run: |
+          echo "long_time=$(date "+%Y-%m-%d %H:%M")" >> $GITHUB_ENV
+          echo "short_time=$(date "+%Y-%m-%d")" >> $GITHUB_ENV
+          echo "tag_name=minimal-$(date "+%Y-%m-%d")-$(head -c 7 <<< "${{ needs.params.outputs.sha }}")" >> $GITHUB_ENV
+
+      - name: Generate release note
+        id: note
+        run: |
+          cat << EOF > release_note.md
+          ## Minimal libmpv Build
+          
+          **MPV Git commit**: https://github.com/mpv-player/mpv/commit/${{ needs.params.outputs.sha }}
+          **FFmpeg version**: 6.1.2
+          **Build Time**: ${{ env.long_time }}
+          **Compiler**: Clang
+          
+          ### Features
+          - Video playback: MP4, MKV, AVI, FLV, TS, WebM
+          - Codecs: H.264, H.265, VP8, VP9, AV1, AAC, MP3, AC3
+          - Network: HTTP, HTTPS, RTMP, UDP, TCP, HLS
+          - Hardware acceleration: DXVA2, D3D11VA, NVDEC, AMF
+          
+          ### Disabled
+          - GPL components (x264, x265, etc.)
+          - Subtitle rendering (libass)
+          - Blu-ray/DVD playback
+          - Scripting engines (Lua, JavaScript)
+          
+          **License**: LGPL compatible
+          EOF
+
+      - name: Generate sha256
+        run: |
+          cd artifacts
+          sha256sum *.7z > sha256.txt
+
+      - name: Create release
+        uses: ncipollo/release-action@v1
+        with:
+          artifacts: "artifacts/*.7z,artifacts/sha256.txt"
+          name: "Minimal libmpv - ${{ env.long_time }}"
+          bodyFile: "release_note.md"
+          tag: "${{ env.tag_name }}"
+          allowUpdates: true
+          artifactErrorsFailBuild: true
+          prerelease: false
